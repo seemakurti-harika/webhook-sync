@@ -98,24 +98,91 @@ pip install -r requirements-dev.txt
 pytest -v        # fakeredis + in-process ASGI mock vendor: no Redis, Docker or network needed
 ```
 61 tests cover: valid / tampered / wrong-secret / stale / malformed signatures; JSON + XML parsing, XXE and path-injection rejection; tenant isolation; replay and 10-way concurrent-duplicate dedupe; lock exclusivity, expiry and stale-release safety; token caching, proactive refresh, 401 refresh, single-flight under concurrency; token-bucket throttling; 429 `Retry-After` handling; 5xx retry → success; retries exhausted → DLQ → replay → success; permanent error → immediate DLQ; exactly-once processing; same-order serialization across 3 workers; crash recovery; corrupt-job handling. The service was also smoke-tested end to end against a real Redis 7.
+## Deploying a public URL (Render)
 
-## Deploying a public URL (single service)
-The API can run the worker loops and serve the mock vendor itself, so one web service + one Redis is enough (Render, Fly.io, Railway; Upstash or Render Key-Value for Redis).
+The service is deployed on Render using a single Docker web service and a Redis Key Value instance.
 
-| Env var | Value |
+### Live deployment
+
+| Resource | URL |
 |---|---|
-| `REDIS_URL` | your Redis URL (`rediss://...` for TLS) |
+| Live API | https://webhook-sync.onrender.com |
+| API documentation (Swagger) | https://webhook-sync.onrender.com/docs |
+| Health check | https://webhook-sync.onrender.com/healthz |
+| Mock vendor | https://webhook-sync.onrender.com/mock |
+
+### Render configuration
+
+- **Repository:** `https://github.com/seemakurti-harika/webhook-sync`
+- **Branch:** `main`
+- **Runtime:** Docker
+- **Region:** Oregon
+- **Root Directory:** blank (repository root)
+- **Dockerfile Path:** `./Dockerfile`
+- **Docker Build Context Directory:** `.`
+
+### Environment variables
+
+Configure these in Render under your web service's Environment settings:
+
+| Environment variable | Value |
+|---|---|
+| `REDIS_URL` | Internal Redis URL from your Render Key Value instance |
 | `EMBEDDED_WORKER` | `1` |
-| `MOUNT_MOCK_VENDOR` | `1` (demo vendor served at `/mock`) |
-| `MOCK_VENDOR_URL` | `https://<your-app-host>/mock` |
-| `ADMIN_API_KEY` | long random string |
+| `MOUNT_MOCK_VENDOR` | `1` |
+| `MOCK_VENDOR_URL` | `http://127.0.0.1:10000/mock` |
+| `ADMIN_API_KEY` | A long, randomly generated secret |
 
-Start command: `uvicorn app.main:create_app --factory --host 0.0.0.0 --port $PORT` (the `Dockerfile` already does this). Then:
-`python scripts/send_webhook.py --url https://<host> --event-id live_1`.
-Replace the demo secrets in `config/tenants.json` before exposing anything real.
+Keep `ADMIN_API_KEY` private. Do not commit it to GitHub or include it in screenshots.
 
-## Configuration
-`REDIS_URL`, `TENANTS_FILE`, `ADMIN_API_KEY`, `SIGNATURE_TOLERANCE_S` (300), `MAX_ATTEMPTS` (5), `BACKOFF_BASE_S` (1), `BACKOFF_CAP_S` (60), `WORKER_CONCURRENCY` (4), `EMBEDDED_WORKER`, `MOUNT_MOCK_VENDOR`, `MOCK_VENDOR_URL`.
+### Start command
+
+The Dockerfile starts the application using:
+
+```bash
+uvicorn app.main:create_app --factory --host 0.0.0.0 --port $PORT
+```
+
+The API, embedded worker and mock vendor run within the same web service. The worker accesses the mounted mock vendor through the local application address.
+
+### Deployment verification
+
+The deployed application was tested end to end:
+
+- Health endpoint returned HTTP 200.
+- Webhook submission returned HTTP 202 (accepted).
+- OAuth2 mock token authentication succeeded.
+- Background worker processed the webhook.
+- Tracking and inventory information were retrieved.
+- Order information was successfully stored and retrieved.
+- Dead-letter queue was empty after successful processing.
+
+Example order lookup:
+
+```http
+GET /admin/orders/acme/ord_1001
+```
+
+Admin endpoints require the `x-admin-key` header containing the configured `ADMIN_API_KEY`.
+
+### Submit a test webhook
+
+```bash
+python scripts/send_webhook.py --url https://webhook-sync.onrender.com --tenant acme --vendor fedex --event-id live_test_1
+```
+
+Expected response:
+
+```json
+{
+  "status": "accepted",
+  "job_id": "<generated-job-id>"
+}
+```
+
+The free Render service may take some time to wake up after inactivity.
+
+**Security note:** The included tenant credentials are demo credentials. Replace them before handling real vendor traffic. Use a secrets manager and appropriate authentication before production use.
 
 ## Known limitations / production hardening
 - **Lock safety:** single-node Redis lock with a 30 s TTL. A worker stalled past the TTL could overlap with another; the worker-level `done` check and idempotent writes bound the damage, but strict guarantees need fencing tokens (or Redlock / Postgres advisory locks).
